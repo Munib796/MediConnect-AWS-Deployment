@@ -16,3 +16,8 @@ frontend/.env
 .idea/
 .DS_Store
 .claude/
+
+# Deployment environment files
+.env
+.env.*
+!.env.example
