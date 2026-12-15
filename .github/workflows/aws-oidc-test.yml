@@ -1,0 +1,149 @@
+name: MediConnect AWS OIDC Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  verify-aws-connectivity:
+
+    name: Verify AWS Authentication and SSM
+
+    if: github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      BACKEND_INSTANCE_ID: ${{ vars.BACKEND_INSTANCE_ID }}
+      FRONTEND_INSTANCE_ID: ${{ vars.FRONTEND_INSTANCE_ID }}
+      AWS_PAGER: ""
+
+    steps:
+
+      # ==============================
+      # 1. Validate configuration
+      # ==============================
+
+      - name: Verify required configuration
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          : "${AWS_ROLE_ARN:?AWS_ROLE_ARN is missing}"
+          : "${AWS_REGION:?AWS_REGION is missing}"
+          : "${EXPECTED_ACCOUNT_ID:?AWS_ACCOUNT_ID is missing}"
+          : "${BACKEND_INSTANCE_ID:?BACKEND_INSTANCE_ID is missing}"
+          : "${FRONTEND_INSTANCE_ID:?FRONTEND_INSTANCE_ID is missing}"
+
+          if [[ "$BACKEND_INSTANCE_ID" == "$FRONTEND_INSTANCE_ID" ]]; then
+            echo "ERROR: Frontend and backend instance IDs must differ."
+            exit 1
+          fi
+
+          echo "Required configuration is available."
+
+      # ==============================
+      # 2. Authenticate using OIDC
+      # ==============================
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: MediConnect-OIDC-${{ github.run_id }}
+          role-duration-seconds: 900
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+
+      # ==============================
+      # 3. Verify AWS identity
+      # ==============================
+
+      - name: Verify assumed AWS identity
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account \
+            --output text)
+
+          CALLER_ARN=$(aws sts get-caller-identity \
+            --query Arn \
+            --output text)
+
+          if [[ "$ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
+            echo "ERROR: Unexpected AWS account."
+            exit 1
+          fi
+
+          EXPECTED_PREFIX="arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/mediconnect-github-deployment-role/"
+
+          if [[ "$CALLER_ARN" != "$EXPECTED_PREFIX"* ]]; then
+            echo "ERROR: Unexpected IAM role."
+            exit 1
+          fi
+
+          echo "AWS account verification: PASSED"
+          echo "IAM role verification: PASSED"
+          echo "OIDC authentication: SUCCESS"
+
+      # ==============================
+      # 4. Verify SSM connectivity
+      # ==============================
+
+      - name: Verify EC2 SSM connectivity
+        run: |
+          check_instance() {
+            local NAME="$1"
+            local INSTANCE_ID="$2"
+
+            STATUS=$(aws ssm describe-instance-information \
+              --region "$AWS_REGION" \
+              --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+              --query 'InstanceInformationList[0].PingStatus' \
+              --output text)
+
+            echo "$NAME SSM status: $STATUS"
+
+            if [[ "$STATUS" != "Online" ]]; then
+              echo "ERROR: $NAME is not online in Systems Manager."
+              exit 1
+            fi
+          }
+
+          check_instance "Backend" "$BACKEND_INSTANCE_ID"
+          check_instance "Frontend" "$FRONTEND_INSTANCE_ID"
+
+          echo "Both EC2 instances are online in Systems Manager."
+
+      # ==============================
+      # 5. Generate verification summary
+      # ==============================
+
+      - name: Generate verification summary
+        run: |
+          {
+            echo "## MediConnect AWS Connectivity Test"
+            echo ""
+            echo "| Verification | Result |"
+            echo "|---|---|"
+            echo "| OIDC authentication | Passed |"
+            echo "| AWS account verification | Passed |"
+            echo "| IAM role verification | Passed |"
+            echo "| Backend SSM connectivity | Online |"
+            echo "| Frontend SSM connectivity | Online |"
+            echo "| Permanent AWS access keys | Not required |"
+            echo "| Application deployment | Not performed |"
+          } >> "$GITHUB_STEP_SUMMARY"
