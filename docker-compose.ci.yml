@@ -1,0 +1,103 @@
+services:
+
+  # Temporary CI Database
+  mediconnect-db:
+    image: postgres:15
+
+    environment:
+      POSTGRES_USER: ci_user
+      POSTGRES_PASSWORD: ci_test_password
+      POSTGRES_DB: mediconnect_ci
+
+    volumes:
+      - ci-db-data:/var/lib/postgresql/data
+
+    networks:
+      - database-network
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ci_user -d mediconnect_ci"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Backend Testing Environment
+  mediconnect-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+    image: mediconnect-backend:ci
+
+    environment:
+      DATABASE_URL: postgresql+psycopg2://ci_user:ci_test_password@mediconnect-db:5432/mediconnect_ci
+
+      JWT_SECRET_KEY: ci-testing-only-secret-not-for-production-123456789
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
+
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: CI_Test_Admin_123!
+
+      MAIL_USERNAME: test@example.com
+      MAIL_PASSWORD: ci_test_password
+      MAIL_FROM: test@example.com
+      MAIL_PORT: "587"
+      MAIL_SERVER: smtp.example.com
+      MAIL_FROM_NAME: MediConnect CI
+
+      ORIGIN_URL: http://127.0.0.1:18081
+
+      CLOUDINARY_CLOUD_NAME: ci-test
+      CLOUDINARY_API_KEY: "123456789"
+      CLOUDINARY_API_SECRET: ci_test_secret
+
+      STRIPE_SECRET_KEY: sk_test_placeholder
+      STRIPE_PUBLISHABLE_KEY: pk_test_placeholder
+      STRIPE_WEBHOOK_SECRET: whsec_placeholder
+
+      GEMINI_API_KEY: ci_test_placeholder
+
+    networks:
+      - web-network
+      - database-network
+
+    depends_on:
+      mediconnect-db:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Frontend Testing Environment
+  mediconnect-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+    image: mediconnect-frontend:ci
+
+    ports:
+      - "127.0.0.1:18081:80"
+
+    networks:
+      - web-network
+
+    depends_on:
+      mediconnect-backend:
+        condition: service_healthy
+
+networks:
+  web-network:
+    driver: bridge
+
+  database-network:
+    driver: bridge
+    internal: true
+
+volumes:
+  ci-db-data:

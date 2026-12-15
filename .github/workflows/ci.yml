@@ -1,0 +1,183 @@
+name: MediConnect CI
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  quality-gates:
+
+    name: Build and Test MediConnect
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 30
+
+    steps:
+
+      # ==============================
+      # 1. Download source code
+      # ==============================
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+
+      # ==============================
+      # 2. Verify runner tools
+      # ==============================
+
+      - name: Verify runner environment
+        run: |
+          docker --version
+          docker compose version
+          python3 --version
+
+
+      # ==============================
+      # 3. Validate Compose
+      # ==============================
+
+      - name: Validate CI configuration
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml config --quiet
+
+
+      # ==============================
+      # 4. Frontend testing
+      # ==============================
+
+      - name: Build frontend builder image
+        run: |
+          docker build \
+            --target builder \
+            -t mediconnect-frontend:ci-builder \
+            ./frontend
+
+      - name: Run frontend linting
+        run: |
+          docker run --rm \
+            mediconnect-frontend:ci-builder \
+            npm run lint
+
+      - name: Verify frontend production build
+        run: |
+          docker run --rm \
+            mediconnect-frontend:ci-builder \
+            npm run build
+
+
+      # ==============================
+      # 5. Build application images
+      # ==============================
+
+      - name: Build CI application images
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml build
+
+
+      # ==============================
+      # 6. Backend unit testing
+      # ==============================
+
+      - name: Run backend unit tests
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml run \
+            --rm \
+            --no-deps \
+            -T \
+            --volume "$PWD/backend/tests:/unit-tests:ro" \
+            mediconnect-backend \
+            python -m unittest discover -s /unit-tests -v
+
+
+      # ==============================
+      # 7. Start isolated environment
+      # ==============================
+
+      - name: Start three-tier CI environment
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml up \
+            -d \
+            --no-build \
+            --wait \
+            --wait-timeout 180
+
+
+      # ==============================
+      # 8. Verify application readiness
+      # ==============================
+
+      - name: Verify application health
+        run: |
+          curl --fail --silent --show-error \
+            --retry 10 \
+            --retry-delay 2 \
+            --retry-connrefused \
+            --max-time 10 \
+            http://127.0.0.1:18081/api/
+
+
+      # ==============================
+      # 9. Integration testing
+      # ==============================
+
+      - name: Run three-tier integration tests
+        run: |
+          python3 -m unittest discover \
+            -s tests/integration -v
+
+
+      # ==============================
+      # 10. Persistence testing
+      # ==============================
+
+      - name: Run database persistence test
+        run: |
+          python3 -m unittest discover \
+            -s tests/persistence -v
+
+
+      # ==============================
+      # 11. Failure diagnostics
+      # ==============================
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml ps -a
+
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml logs \
+            --no-color --tail 100
+
+
+      # ==============================
+      # 12. Cleanup temporary resources
+      # ==============================
+
+      - name: Clean up CI environment
+        if: always()
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml down \
+            --volumes \
+            --remove-orphans
