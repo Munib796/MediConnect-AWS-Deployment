@@ -47,10 +47,13 @@ jobs:
       # 3. Validate Compose
       # ==============================
 
-      - name: Validate CI configuration
+      # ==============================
+      # Deployment script validation
+      # ==============================
+
+      - name: Validate deployment scripts
         run: |
-          docker compose -p mediconnect-ci \
-            -f docker-compose.ci.yml config --quiet
+          bash deploy/validate-scripts.sh
 
       # ==============================
       # 4. Frontend testing

@@ -1,0 +1,2 @@
+# Linux deployment scripts must use LF line endings
+deploy/*.sh text eol=lf
