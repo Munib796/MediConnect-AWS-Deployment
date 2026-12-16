@@ -106,6 +106,18 @@ jobs:
           docker compose -p mediconnect-ci \
             -f docker-compose.ci.yml build
 
+      - name: Test automatic deployment rollback
+        run: |
+          docker run --rm \
+            --pull=never \
+            --network none \
+            --user 0:0 \
+            --mount "type=bind,source=$PWD/deploy,target=/deploy,readonly" \
+            --mount "type=bind,source=$PWD/tests/deployment,target=/tests,readonly" \
+            --entrypoint python3 \
+            mediconnect-backend:ci \
+            /tests/test_rollback.py
+
       # ==============================
       # 6. Backend unit testing
       # ==============================
