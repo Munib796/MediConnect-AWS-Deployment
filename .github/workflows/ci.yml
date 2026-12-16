@@ -15,13 +15,11 @@ permissions:
   contents: read
 
 jobs:
-
   # ==============================
   # 1. Testing-only executions
   # ==============================
 
   quality-gates:
-
     name: Build and Test MediConnect
 
     if: github.event_name != 'push'
@@ -39,7 +37,6 @@ jobs:
   # ==============================
 
   publish-images:
-
     name: Build, Test and Publish MediConnect
 
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -58,7 +55,6 @@ jobs:
   # ==============================
 
   verify-release:
-
     name: Verify Immutable Release Outputs
 
     needs: publish-images
@@ -78,7 +74,6 @@ jobs:
       SOURCE_COMMIT: ${{ needs.publish-images.outputs.source_commit }}
 
     steps:
-
       - name: Validate release image references
         shell: bash
         run: |
@@ -116,3 +111,27 @@ jobs:
             echo "- Source commit: \`$SOURCE_COMMIT\`"
             echo "- Verification: PASSED"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==============================
+  # 4. Automated AWS deployment
+  # ==============================
+
+  deploy-to-aws:
+    name: Automated AWS Deployment
+
+    needs:
+      - publish-images
+      - verify-release
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY_ENABLED == 'true'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    uses: ./.github/workflows/deploy-release.yml
+
+    with:
+      backend_image: ${{ needs.publish-images.outputs.backend_image }}
+      frontend_image: ${{ needs.publish-images.outputs.frontend_image }}
+      source_commit: ${{ needs.publish-images.outputs.source_commit }}
