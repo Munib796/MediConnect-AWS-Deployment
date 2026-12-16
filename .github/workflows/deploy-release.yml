@@ -6,26 +6,19 @@ on:
       backend_image:
         required: true
         type: string
-
       frontend_image:
         required: true
         type: string
-
       source_commit:
         required: true
         type: string
 
 jobs:
-
   deploy:
-
     name: Deploy MediConnect to AWS
-
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY_ENABLED == 'true'
-
     runs-on: ubuntu-24.04
-
-    timeout-minutes: 40
+    timeout-minutes: 55
 
     permissions:
       contents: read
@@ -43,47 +36,30 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-
       BACKEND_INSTANCE_ID: ${{ vars.BACKEND_INSTANCE_ID }}
-      FRONTEND_INSTANCE_ID: ${{ vars.FRONTEND_INSTANCE_ID }}
-
+      FRONTEND_ASG_NAME: ${{ vars.FRONTEND_ASG_NAME }}
+      FRONTEND_IMAGE_PARAMETER: ${{ vars.FRONTEND_IMAGE_PARAMETER }}
+      FRONTEND_TARGET_GROUP_ARN: ${{ vars.FRONTEND_TARGET_GROUP_ARN }}
       BACKEND_IMAGE: ${{ inputs.backend_image }}
       FRONTEND_IMAGE: ${{ inputs.frontend_image }}
       SOURCE_COMMIT: ${{ inputs.source_commit }}
-
       AWS_PAGER: ""
 
     steps:
-
-      # ==============================
-      # 1. Validate deployment inputs
-      # ==============================
-
       - name: Validate deployment configuration
         run: |
           set -euo pipefail
-
           [[ "$AWS_REGION" == "ap-south-1" ]]
-
           [[ "$AWS_ACCOUNT_ID" == "273936970295" ]]
-
           [[ "$AWS_ROLE_ARN" == "arn:aws:iam::273936970295:role/mediconnect-github-deployment-role" ]]
-
           [[ "$BACKEND_INSTANCE_ID" == "i-09be676a0fd894ead" ]]
-
-          [[ "$FRONTEND_INSTANCE_ID" == "i-0515f1bbecb91cfd0" ]]
-
+          [[ "$FRONTEND_ASG_NAME" == "mediconnect-frontend-asg" ]]
+          [[ "$FRONTEND_IMAGE_PARAMETER" == "/mediconnect/production/frontend/image" ]]
+          [[ "$FRONTEND_TARGET_GROUP_ARN" == "arn:aws:elasticloadbalancing:ap-south-1:273936970295:targetgroup/mediconnect-frontend-tg/2151c4818578ead7" ]]
           [[ "$BACKEND_IMAGE" =~ ^ghcr[.]io/munib796/mediconnect-backend@sha256:[a-f0-9]{64}$ ]]
-
           [[ "$FRONTEND_IMAGE" =~ ^ghcr[.]io/munib796/mediconnect-frontend@sha256:[a-f0-9]{64}$ ]]
-
           [[ "$SOURCE_COMMIT" == "$GITHUB_SHA" ]]
-
           echo "Deployment configuration: VERIFIED"
-
-      # ==============================
-      # 2. Authenticate using OIDC
-      # ==============================
 
       - name: Authenticate with AWS
         uses: aws-actions/configure-aws-credentials@v6.3.2
@@ -93,220 +69,311 @@ jobs:
           role-session-name: MediConnectAutomatedDeployment
           role-duration-seconds: 3600
 
-      # ==============================
-      # 3. Verify AWS identity
-      # ==============================
-
-      - name: Verify AWS account
+      - name: Verify AWS account and backend connectivity
         run: |
           set -euo pipefail
-
-          ACCOUNT=$(aws sts get-caller-identity \
-            --query Account \
-            --output text)
-
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
           [[ "$ACCOUNT" == "$AWS_ACCOUNT_ID" ]]
-
-          echo "AWS account verification: PASSED"
-
-      # ==============================
-      # 4. Verify managed instances
-      # ==============================
-
-      - name: Verify SSM connectivity
-        run: |
-          set -euo pipefail
-
-          for INSTANCE in "$BACKEND_INSTANCE_ID" "$FRONTEND_INSTANCE_ID"; do
-
-            STATUS=$(aws ssm describe-instance-information \
-              --filters "Key=InstanceIds,Values=$INSTANCE" \
-              --query 'InstanceInformationList[0].PingStatus' \
-              --output text)
-
-            echo "$INSTANCE: $STATUS"
-
-            [[ "$STATUS" == "Online" ]]
-
-          done
-
-          echo "SSM connectivity: PASSED"
-
-      # ==============================
-      # 5. Reject outdated releases
-      # ==============================
+          STATUS=$(aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$BACKEND_INSTANCE_ID" \
+            --query 'InstanceInformationList[0].PingStatus' --output text)
+          [[ "$STATUS" == "Online" ]]
+          echo "AWS identity and backend SSM: PASSED"
 
       - name: Verify current main branch commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-
-          LATEST_COMMIT=$(gh api \
-            "repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
-            --jq '.object.sha')
-
-          if [[ "$SOURCE_COMMIT" != "$LATEST_COMMIT" ]]; then
-
+          LATEST_COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          [[ "$SOURCE_COMMIT" == "$LATEST_COMMIT" ]] || {
             echo "ERROR: A newer commit exists on main."
-            echo "Outdated deployment rejected."
-
             exit 1
-
-          fi
-
+          }
           echo "Release commit: VERIFIED"
 
-      # ==============================
-      # 6. Execute backend and frontend
-      #    deployments sequentially
-      # ==============================
-
-      - name: Deploy immutable application images
+      - name: Verify stable frontend capacity and approved image
         run: |
           set -euo pipefail
+          GROUP=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$FRONTEND_ASG_NAME" \
+            --query 'AutoScalingGroups[0]' --output json)
 
-          ERROR_FILE=$(mktemp)
-
-          trap 'rm -f "$ERROR_FILE"' EXIT
-
-          deploy_tier() {
-
-            local TIER="$1"
-            local DOCUMENT="$2"
-            local INSTANCE="$3"
-            local IMAGE="$4"
-
-            echo "========================================"
-            echo "Deploying MediConnect $TIER"
-            echo "========================================"
-
-            local PARAMETERS
-
-            PARAMETERS=$(jq -nc \
-              --arg image "$IMAGE" \
-              '{Image:[$image]}')
-
-            local COMMAND_ID
-
-            COMMAND_ID=$(aws ssm send-command \
-              --document-name "$DOCUMENT" \
-              --document-version "1" \
-              --instance-ids "$INSTANCE" \
-              --parameters "$PARAMETERS" \
-              --timeout-seconds 120 \
-              --comment "MediConnect automated deployment" \
-              --query 'Command.CommandId' \
-              --output text)
-
-            echo "SSM Command ID: $COMMAND_ID"
-
-            {
-              echo "### $TIER deployment"
-              echo ""
-              echo "- Image: \`$IMAGE\`"
-              echo "- SSM command ID: \`$COMMAND_ID\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            local DEADLINE=$((SECONDS + 1080))
-
-            while (( SECONDS < DEADLINE )); do
-
-              if RESULT=$(aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$INSTANCE" \
-                --query '{Status:Status,ResponseCode:ResponseCode,StatusDetails:StatusDetails}' \
-                --output json \
-                2> "$ERROR_FILE"); then
-
-                STATUS=$(jq -r '.Status' <<< "$RESULT")
-
-                RESPONSE_CODE=$(jq -r '.ResponseCode' <<< "$RESULT")
-
-                echo "$TIER deployment status: $STATUS"
-
-                case "$STATUS" in
-
-                  Success)
-
-                    [[ "$RESPONSE_CODE" == "0" ]]
-
-                    echo "$TIER deployment: SUCCESS"
-
-                    echo "- Result: SUCCESS" \
-                      >> "$GITHUB_STEP_SUMMARY"
-
-                    return 0
-                    ;;
-
-                  Pending|InProgress|Delayed|Cancelling)
-                    ;;
-
-                  *)
-
-                    echo "$TIER deployment: FAILED"
-                    echo "$RESULT"
-
-                    echo "- Result: FAILED" \
-                      >> "$GITHUB_STEP_SUMMARY"
-
-                    return 1
-                    ;;
-
-                esac
-
-              else
-
-                if ! grep -q "InvocationDoesNotExist" "$ERROR_FILE"; then
-
-                  cat "$ERROR_FILE"
-
-                  return 1
-
-                fi
-
-              fi
-
-              sleep 5
-
-            done
-
-            echo "$TIER deployment verification timed out."
-
-            echo "- Result: VERIFICATION TIMEOUT" \
-              >> "$GITHUB_STEP_SUMMARY"
-
-            return 1
-
+          # Deploy during the stable, one-instance baseline for this lab.
+          jq -e --arg tg "$FRONTEND_TARGET_GROUP_ARN" '
+            .AutoScalingGroupARN == "arn:aws:autoscaling:ap-south-1:273936970295:autoScalingGroup:aa069d3a-c630-4846-8dcc-0920663b5636:autoScalingGroupName/mediconnect-frontend-asg" and
+            .LaunchTemplate.LaunchTemplateId == "lt-0cd455fdf291fb977" and
+            .LaunchTemplate.Version == "2" and
+            (.HealthCheckType | contains("ELB")) and
+            .MinSize == 1 and .MaxSize == 2 and .DesiredCapacity == 1 and
+            (.TargetGroupARNs == [$tg]) and
+            (.Instances | length == 1) and
+            (.Instances[0] | .LifecycleState == "InService" and .HealthStatus == "Healthy" and
+              .LaunchTemplate.LaunchTemplateId == "lt-0cd455fdf291fb977" and .LaunchTemplate.Version == "2")
+          ' <<< "$GROUP" > /dev/null || {
+            echo "ERROR: ASG must be stable at one healthy Version 2 instance before deployment."
+            exit 1
           }
 
-          # Deploy backend first.
+          OLD_ID=$(jq -r '.Instances[0].InstanceId' <<< "$GROUP")
+          [[ "$OLD_ID" =~ ^i-[a-f0-9]+$ ]]
+          TARGETS=$(aws elbv2 describe-target-health \
+            --target-group-arn "$FRONTEND_TARGET_GROUP_ARN" \
+            --query TargetHealthDescriptions --output json)
+          jq -e --arg id "$OLD_ID" '
+            length == 1 and .[0].Target.Id == $id and
+            .[0].Target.Port == 80 and .[0].TargetHealth.State == "healthy"
+          ' <<< "$TARGETS" > /dev/null
 
-          deploy_tier \
-            backend \
-            MediConnect-DeployBackend \
-            "$BACKEND_INSTANCE_ID" \
-            "$BACKEND_IMAGE"
+          LATEST_REFRESH=$(aws autoscaling describe-instance-refreshes \
+            --auto-scaling-group-name "$FRONTEND_ASG_NAME" \
+            --max-records 1 --no-paginate \
+            --query 'InstanceRefreshes[0].Status' --output text)
+          case "$LATEST_REFRESH" in
+            None|Successful|Failed|Cancelled|RollbackSuccessful|RollbackFailed) ;;
+            *) echo "ERROR: Instance refresh is active or in an unknown state: $LATEST_REFRESH"; exit 1 ;;
+          esac
 
-          # Deploy frontend only if backend succeeds.
+          OLD_IMAGE=$(aws ssm get-parameter --name "$FRONTEND_IMAGE_PARAMETER" \
+            --query 'Parameter.Value' --output text)
+          [[ "$OLD_IMAGE" =~ ^ghcr[.]io/munib796/mediconnect-frontend@sha256:[a-f0-9]{64}$ ]]
+          {
+            echo "OLD_FRONTEND_ID=$OLD_ID"
+            echo "OLD_FRONTEND_IMAGE=$OLD_IMAGE"
+          } >> "$GITHUB_ENV"
+          {
+            echo "## Deployment preflight"
+            echo "- Original frontend instance: $OLD_ID"
+            echo "- Previous approved frontend image: $OLD_IMAGE"
+            echo "- ASG and target health: PASSED"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          deploy_tier \
-            frontend \
-            MediConnect-DeployFrontend \
-            "$FRONTEND_INSTANCE_ID" \
-            "$FRONTEND_IMAGE"
+      - name: Deploy immutable backend image through SSM
+        run: |
+          set -euo pipefail
+          ERROR_FILE=$(mktemp)
+          trap 'rm -f "$ERROR_FILE"' EXIT
+          PARAMETERS=$(jq -nc --arg image "$BACKEND_IMAGE" '{Image:[$image]}')
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name MediConnect-DeployBackend \
+            --document-version "1" \
+            --instance-ids "$BACKEND_INSTANCE_ID" \
+            --parameters "$PARAMETERS" \
+            --timeout-seconds 120 \
+            --comment "MediConnect automated deployment" \
+            --query 'Command.CommandId' --output text)
+          {
+            echo "## Backend deployment"
+            echo "- Image: $BACKEND_IMAGE"
+            echo "- SSM command ID: $COMMAND_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      # ==============================
-      # 7. Record successful release
-      # ==============================
+          DEADLINE=$((SECONDS + 1080))
+          while (( SECONDS < DEADLINE )); do
+            if RESULT=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$BACKEND_INSTANCE_ID" \
+              --query '{Status:Status,ResponseCode:ResponseCode,StatusDetails:StatusDetails}' \
+              --output json 2> "$ERROR_FILE"); then
+              STATUS=$(jq -r '.Status' <<< "$RESULT")
+              echo "Backend deployment status: $STATUS"
+              case "$STATUS" in
+                Success)
+                  [[ "$(jq -r '.ResponseCode' <<< "$RESULT")" == "0" ]]
+                  echo "- Result: SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *)
+                  echo "$RESULT"
+                  echo "- Result: FAILED" >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                  ;;
+              esac
+            elif ! grep -q "InvocationDoesNotExist" "$ERROR_FILE"; then
+              cat "$ERROR_FILE"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "ERROR: Backend deployment verification timed out."
+          exit 1
+
+      - name: Deploy immutable frontend image through ASG refresh
+        run: |
+          set -euo pipefail
+          REFRESH_ID=""
+          MUTATION_ATTEMPTED=0
+
+          read_pointer() {
+            aws ssm get-parameter --name "$FRONTEND_IMAGE_PARAMETER" \
+              --query 'Parameter.Value' --output text
+          }
+
+          refresh_status() {
+            aws autoscaling describe-instance-refreshes \
+              --auto-scaling-group-name "$FRONTEND_ASG_NAME" \
+              --instance-refresh-ids "$REFRESH_ID" \
+              --query 'InstanceRefreshes[0].Status' --output text
+          }
+
+          failure_handler() {
+            local rc=$?
+            trap - EXIT
+            if (( rc == 0 || MUTATION_ATTEMPTED == 0 )); then
+              exit "$rc"
+            fi
+            set +e
+            echo "::error::Frontend refresh failed. Recovery verification is required."
+            local current state
+            current=$(read_pointer)
+            if [[ "$current" == "$OLD_FRONTEND_IMAGE" ]]; then
+              echo "- Previous frontend pointer is unchanged/restored." >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$current" == "$FRONTEND_IMAGE" ]] &&
+              aws ssm put-parameter --name "$FRONTEND_IMAGE_PARAMETER" \
+                --type String --value "$OLD_FRONTEND_IMAGE" --overwrite > /dev/null &&
+              [[ "$(read_pointer)" == "$OLD_FRONTEND_IMAGE" ]]; then
+              echo "- Previous approved frontend pointer restored." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Could not safely verify or restore the previous frontend pointer."
+              echo "- Manual pointer recovery required: $OLD_FRONTEND_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [[ -n "$REFRESH_ID" ]]; then
+              state=$(refresh_status)
+              case "$state" in
+                Pending|InProgress|Baking)
+                  aws autoscaling cancel-instance-refresh \
+                    --auto-scaling-group-name "$FRONTEND_ASG_NAME" || true
+                  ;;
+                *) echo "Refresh state on failure: $state" ;;
+              esac
+            fi
+            {
+              echo "- Frontend recovery: inspect active refresh and restore prior fleet through a new refresh if necessary."
+              echo "- Backend was deployed separately; no cross-tier rollback is implied."
+              echo "- Deployment result: FAILED"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          }
+
+          trap failure_handler EXIT
+
+          # Recheck baseline before changing the pointer.
+          GROUP=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$FRONTEND_ASG_NAME" \
+            --query 'AutoScalingGroups[0]' --output json)
+          jq -e --arg id "$OLD_FRONTEND_ID" --arg tg "$FRONTEND_TARGET_GROUP_ARN" '
+            .AutoScalingGroupARN == "arn:aws:autoscaling:ap-south-1:273936970295:autoScalingGroup:aa069d3a-c630-4846-8dcc-0920663b5636:autoScalingGroupName/mediconnect-frontend-asg" and
+            .LaunchTemplate.LaunchTemplateId == "lt-0cd455fdf291fb977" and
+            .LaunchTemplate.Version == "2" and (.HealthCheckType | contains("ELB")) and
+            .MinSize == 1 and .MaxSize == 2 and .DesiredCapacity == 1 and
+            .TargetGroupARNs == [$tg] and
+            (.Instances | length == 1) and
+            (.Instances[0] | .InstanceId == $id and .HealthStatus == "Healthy" and .LifecycleState == "InService")
+          ' <<< "$GROUP" > /dev/null
+          TARGETS=$(aws elbv2 describe-target-health \
+            --target-group-arn "$FRONTEND_TARGET_GROUP_ARN" \
+            --query TargetHealthDescriptions --output json)
+          jq -e --arg id "$OLD_FRONTEND_ID" '
+            length == 1 and .[0].Target.Id == $id and
+            .[0].Target.Port == 80 and .[0].TargetHealth.State == "healthy"
+          ' <<< "$TARGETS" > /dev/null
+          [[ "$(read_pointer)" == "$OLD_FRONTEND_IMAGE" ]]
+
+          LATEST_REFRESH=$(aws autoscaling describe-instance-refreshes \
+            --auto-scaling-group-name "$FRONTEND_ASG_NAME" \
+            --max-records 1 --no-paginate \
+            --query 'InstanceRefreshes[0].Status' --output text)
+          case "$LATEST_REFRESH" in
+            None|Successful|Failed|Cancelled|RollbackSuccessful|RollbackFailed) ;;
+            *) echo "ERROR: Existing instance refresh must finish first."; exit 1 ;;
+          esac
+
+          {
+            echo "## Frontend ASG deployment"
+            echo "- Image: $FRONTEND_IMAGE"
+            echo "- Previous image: $OLD_FRONTEND_IMAGE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          MUTATION_ATTEMPTED=1
+          if [[ "$FRONTEND_IMAGE" != "$OLD_FRONTEND_IMAGE" ]]; then
+            aws ssm put-parameter --name "$FRONTEND_IMAGE_PARAMETER" \
+              --type String --value "$FRONTEND_IMAGE" --overwrite > /dev/null
+          fi
+          [[ "$(read_pointer)" == "$FRONTEND_IMAGE" ]]
+
+          REFRESH_ID=$(aws autoscaling start-instance-refresh \
+            --auto-scaling-group-name "$FRONTEND_ASG_NAME" \
+            --strategy Rolling \
+            --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"InstanceWarmup":300,"SkipMatching":false,"AutoRollback":false}' \
+            --query InstanceRefreshId --output text)
+          [[ "$REFRESH_ID" =~ ^[a-f0-9-]+$ ]]
+          echo "- Instance refresh ID: $REFRESH_ID" >> "$GITHUB_STEP_SUMMARY"
+
+          DEADLINE=$((SECONDS + 1200))
+          while (( SECONDS < DEADLINE )); do
+            STATUS=$(refresh_status)
+            echo "Frontend refresh status: $STATUS"
+            case "$STATUS" in
+              Successful) break ;;
+              Pending|InProgress|Baking) ;;
+              *) echo "ERROR: Refresh did not succeed: $STATUS"; exit 1 ;;
+            esac
+            sleep 15
+          done
+          [[ "${STATUS:-}" == "Successful" ]] || {
+            echo "ERROR: Refresh verification timed out."
+            exit 1
+          }
+
+          # Verify the previous instance is gone and all current
+          # frontend instances are healthy, registered Version 2 nodes.
+          DEADLINE=$((SECONDS + 180))
+          VERIFIED=0
+          while (( SECONDS < DEADLINE )); do
+            GROUP=$(aws autoscaling describe-auto-scaling-groups \
+              --auto-scaling-group-names "$FRONTEND_ASG_NAME" \
+              --query 'AutoScalingGroups[0]' --output json)
+            TARGETS=$(aws elbv2 describe-target-health \
+              --target-group-arn "$FRONTEND_TARGET_GROUP_ARN" \
+              --query TargetHealthDescriptions --output json)
+
+            if jq -e --arg old "$OLD_FRONTEND_ID" --arg tg "$FRONTEND_TARGET_GROUP_ARN" '
+              .TargetGroupARNs == [$tg] and
+              .LaunchTemplate.LaunchTemplateId == "lt-0cd455fdf291fb977" and
+              .LaunchTemplate.Version == "2" and
+              .DesiredCapacity >= 1 and .DesiredCapacity <= 2 and
+              (.Instances | length) == .DesiredCapacity and
+              (.Instances | all(.InstanceId != $old and .LifecycleState == "InService" and
+                .HealthStatus == "Healthy" and
+                .LaunchTemplate.LaunchTemplateId == "lt-0cd455fdf291fb977" and .LaunchTemplate.Version == "2"))
+            ' <<< "$GROUP" > /dev/null &&
+              jq -e --argjson group "$GROUP" '
+                (map(.Target.Id) | sort) == ($group.Instances | map(.InstanceId) | sort) and
+                all(.Target.Port == 80 and .TargetHealth.State == "healthy")
+              ' <<< "$TARGETS" > /dev/null; then
+              VERIFIED=1
+              break
+            fi
+            sleep 10
+          done
+
+          [[ "$VERIFIED" == "1" ]]
+          [[ "$(read_pointer)" == "$FRONTEND_IMAGE" ]]
+          {
+            echo "- Fresh healthy frontend instances: $(jq -r '[.Instances[].InstanceId] | join(", ")' <<< "$GROUP")"
+            echo "- Previous instance replaced: PASSED"
+            echo "- ALB target health: PASSED"
+            echo "- Approved frontend digest: VERIFIED"
+            echo "- Result: SUCCESS"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record deployment success
         run: |
           {
             echo "## MediConnect Deployment"
-            echo ""
-            echo "- Source commit: \`$SOURCE_COMMIT\`"
-            echo "- Backend deployment: PASSED"
-            echo "- Frontend deployment: PASSED"
+            echo "- Source commit: $SOURCE_COMMIT"
+            echo "- Backend SSM deployment: PASSED"
+            echo "- Frontend ASG refresh and target health: PASSED"
             echo "- Deployment result: SUCCESS"
           } >> "$GITHUB_STEP_SUMMARY"
