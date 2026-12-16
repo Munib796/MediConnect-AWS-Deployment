@@ -8,6 +8,19 @@ on:
         required: true
         type: boolean
 
+    outputs:
+      backend_image:
+        description: Published immutable backend image reference
+        value: ${{ jobs.build-and-test.outputs.backend_image }}
+
+      frontend_image:
+        description: Published immutable frontend image reference
+        value: ${{ jobs.build-and-test.outputs.frontend_image }}
+
+      source_commit:
+        description: Source commit used to build the images
+        value: ${{ jobs.build-and-test.outputs.source_commit }}
+
 jobs:
 
   build-and-test:
@@ -21,6 +34,11 @@ jobs:
     defaults:
       run:
         shell: bash
+
+    outputs:
+      backend_image: ${{ steps.publish.outputs.backend_image }}
+      frontend_image: ${{ steps.publish.outputs.frontend_image }}
+      source_commit: ${{ steps.publish.outputs.source_commit }}
 
     steps:
 
@@ -44,12 +62,13 @@ jobs:
           python3 --version
 
       # ==============================
-      # 3. Validate Compose
+      # 3. Validate configuration
       # ==============================
 
-      # ==============================
-      # Deployment script validation
-      # ==============================
+      - name: Validate CI configuration
+        run: |
+          docker compose -p mediconnect-ci \
+            -f docker-compose.ci.yml config --quiet
 
       - name: Validate deployment scripts
         run: |
@@ -188,15 +207,28 @@ jobs:
 
       # ==============================
       # 14. Publish tested images
+      #     and capture registry digests
       # ==============================
 
       - name: Tag and publish tested images
+        id: publish
         if: inputs.publish && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
+          set -euo pipefail
+
           VERSION="sha-${GITHUB_SHA}"
 
-          BACKEND="ghcr.io/munib796/mediconnect-backend:${VERSION}"
-          FRONTEND="ghcr.io/munib796/mediconnect-frontend:${VERSION}"
+          BACKEND_REPO="ghcr.io/munib796/mediconnect-backend"
+          FRONTEND_REPO="ghcr.io/munib796/mediconnect-frontend"
+
+          BACKEND_TAG="${BACKEND_REPO}:${VERSION}"
+          FRONTEND_TAG="${FRONTEND_REPO}:${VERSION}"
+
+          LOG_DIR=$(mktemp -d)
+
+          trap 'rm -rf -- "$LOG_DIR"' EXIT
+
+          # Verify the tested local images.
 
           docker image inspect mediconnect-backend:ci \
             --format '{{.Id}} {{.Os}}/{{.Architecture}}'
@@ -204,22 +236,73 @@ jobs:
           docker image inspect mediconnect-frontend:ci \
             --format '{{.Id}} {{.Os}}/{{.Architecture}}'
 
-          docker tag mediconnect-backend:ci "$BACKEND"
-          docker tag mediconnect-frontend:ci "$FRONTEND"
+          # Tag the exact tested images without rebuilding.
 
-          docker push "$BACKEND"
-          docker push "$FRONTEND"
+          docker tag mediconnect-backend:ci "$BACKEND_TAG"
 
-          echo "Backend image: $BACKEND"
-          echo "Frontend image: $FRONTEND"
+          docker tag mediconnect-frontend:ci "$FRONTEND_TAG"
+
+          # Push images and capture successful push output.
+
+          docker push "$BACKEND_TAG" 2>&1 | \
+            tee "$LOG_DIR/backend-push.log"
+
+          docker push "$FRONTEND_TAG" 2>&1 | \
+            tee "$LOG_DIR/frontend-push.log"
+
+          # Extract the registry manifest digests.
+
+          BACKEND_DIGEST=$(awk \
+            -v tag="${VERSION}:" \
+            '$1 == tag && $2 == "digest:" {print $3}' \
+            "$LOG_DIR/backend-push.log")
+
+          FRONTEND_DIGEST=$(awk \
+            -v tag="${VERSION}:" \
+            '$1 == tag && $2 == "digest:" {print $3}' \
+            "$LOG_DIR/frontend-push.log")
+
+          # Reject missing or malformed digests.
+
+          if [[ ! "$BACKEND_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Invalid backend registry digest."
+            exit 1
+          fi
+
+          if [[ ! "$FRONTEND_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Invalid frontend registry digest."
+            exit 1
+          fi
+
+          # Construct immutable image references.
+
+          BACKEND_IMAGE="${BACKEND_REPO}@${BACKEND_DIGEST}"
+
+          FRONTEND_IMAGE="${FRONTEND_REPO}@${FRONTEND_DIGEST}"
+
+          echo "Backend immutable image: $BACKEND_IMAGE"
+          echo "Frontend immutable image: $FRONTEND_IMAGE"
+
+          # Export outputs for downstream jobs.
+
+          {
+            echo "backend_image=$BACKEND_IMAGE"
+            echo "frontend_image=$FRONTEND_IMAGE"
+            echo "source_commit=$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+          # Publish workflow summary.
 
           {
             echo "## Published MediConnect Images"
             echo ""
-            echo "- Backend: \`$BACKEND\`"
-            echo "- Frontend: \`$FRONTEND\`"
+            echo "- Backend tag: \`$BACKEND_TAG\`"
+            echo "- Frontend tag: \`$FRONTEND_TAG\`"
+            echo "- Backend digest: \`$BACKEND_IMAGE\`"
+            echo "- Frontend digest: \`$FRONTEND_IMAGE\`"
             echo "- Source commit: \`$GITHUB_SHA\`"
-            echo "- Automated quality gates: Passed"
+            echo "- Automated quality gates: PASSED"
+            echo "- Immutable digest validation: PASSED"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ==============================

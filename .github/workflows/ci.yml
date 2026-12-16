@@ -16,7 +16,9 @@ permissions:
 
 jobs:
 
-  # Testing only for pull requests and manual executions.
+  # ==============================
+  # 1. Testing-only executions
+  # ==============================
 
   quality-gates:
 
@@ -32,8 +34,9 @@ jobs:
     with:
       publish: false
 
-
-  # Build, test and publish for pushes to main.
+  # ==============================
+  # 2. Build, test and publish
+  # ==============================
 
   publish-images:
 
@@ -49,3 +52,67 @@ jobs:
 
     with:
       publish: true
+
+  # ==============================
+  # 3. Verify published release
+  # ==============================
+
+  verify-release:
+
+    name: Verify Immutable Release Outputs
+
+    needs: publish-images
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 5
+
+    permissions:
+      contents: read
+
+    env:
+      BACKEND_IMAGE: ${{ needs.publish-images.outputs.backend_image }}
+      FRONTEND_IMAGE: ${{ needs.publish-images.outputs.frontend_image }}
+      SOURCE_COMMIT: ${{ needs.publish-images.outputs.source_commit }}
+
+    steps:
+
+      - name: Validate release image references
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$BACKEND_IMAGE" =~ ^ghcr[.]io/munib796/mediconnect-backend@sha256:[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Invalid backend image reference."
+            exit 1
+          fi
+
+          if [[ ! "$FRONTEND_IMAGE" =~ ^ghcr[.]io/munib796/mediconnect-frontend@sha256:[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Invalid frontend image reference."
+            exit 1
+          fi
+
+          if [[ "$SOURCE_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "ERROR: Release source commit mismatch."
+            exit 1
+          fi
+
+          echo "Backend image reference: VERIFIED"
+          echo "Frontend image reference: VERIFIED"
+          echo "Source commit: VERIFIED"
+
+          echo ""
+          echo "Backend: $BACKEND_IMAGE"
+          echo "Frontend: $FRONTEND_IMAGE"
+          echo "Commit: $SOURCE_COMMIT"
+
+          {
+            echo "## Immutable Release Verification"
+            echo ""
+            echo "- Backend: \`$BACKEND_IMAGE\`"
+            echo "- Frontend: \`$FRONTEND_IMAGE\`"
+            echo "- Source commit: \`$SOURCE_COMMIT\`"
+            echo "- Verification: PASSED"
+          } >> "$GITHUB_STEP_SUMMARY"
